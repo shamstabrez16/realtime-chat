@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <title>Spring Boot WebSocket Chat</title>
+    <style>
+        body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; max-width: 980px; margin: 24px auto; padding: 0 16px; }
+        .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; }
+        .row { display: flex; gap: 8px; flex-wrap: wrap; }
+        input, select, button { padding: 10px 12px; border-radius: 10px; border: 1px solid #ccc; }
+        button { cursor: pointer; }
+        #chat { height: 420px; overflow: auto; border: 1px solid #eee; border-radius: 12px; padding: 12px; background: #fafafa; }
+        .msg { padding: 8px 10px; border-radius: 10px; margin: 8px 0; background: white; border: 1px solid #eee; }
+        .meta { font-size: 12px; opacity: 0.7; margin-bottom: 4px; }
+        .sys { background: #fff7e6; border-color: #ffe2a8; }
+        .me { background: #e8f4ff; border-color: #b8dcff; }
+        .hidden { display: none; }
+        .pill { display:inline-block; padding: 4px 10px; border: 1px solid #eee; border-radius: 999px; background:#fff; }
+    </style>
+</head>
+<body>
+<h1>Real-time Chat (Rooms)</h1>
+
+<div class="card" id="loginCard">
+    <div class="row">
+        <input id="username" placeholder="Username" style="flex:1; min-width: 180px"/>
+        <select id="roomSelect" style="min-width: 160px">
+            <option value="general">general</option>
+            <option value="tech">tech</option>
+            <option value="random">random</option>
+        </select>
+        <input id="customRoom" placeholder="Or type room name" style="flex:1; min-width: 180px"/>
+        <button id="btnJoin">Join</button>
+    </div>
+    <p style="opacity:.7; margin: 10px 0 0;">Open this page in two tabs to test rooms.</p>
+</div>
+
+<div class="card hidden" id="chatCard">
+    <div class="row" style="align-items:center; margin-bottom: 10px;">
+        <span class="pill">User: <b id="who"></b></span>
+        <span class="pill">Room: <b id="roomLabel"></b></span>
+        <span style="flex:1"></span>
+
+        <select id="switchRoomSelect" style="min-width: 160px">
+            <option value="general">general</option>
+            <option value="tech">tech</option>
+            <option value="random">random</option>
+        </select>
+        <input id="switchCustomRoom" placeholder="Or type room" style="min-width: 180px"/>
+        <button id="btnSwitchRoom">Switch room</button>
+    </div>
+
+    <div id="chat"></div>
+
+    <div class="row" style="margin-top:10px;">
+        <input id="message" placeholder="Type a message..." style="flex:1; min-width: 240px"/>
+        <button id="btnSend">Send</button>
+        <button id="btnDisconnect">Disconnect</button>
+    </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/stompjs@2.3.3/lib/stomp.min.js"></script>
+<script>
+    let stompClient = null;
+    let currentUser = null;
+    let currentRoom = null;
+    let roomSubscription = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function show(el, yes) {
+      el.classList.toggle('hidden', !yes);
+    }
+
+    function normalizeRoom(room) {
+      const trimmed = (room || '').trim().toLowerCase();
+      if (!trimmed) return 'general';
+      return trimmed.replace(/[^a-z0-9_-]/g, '-');
+    }
+
+    function roomTopic(room) {
+      return `/topic/rooms/${normalizeRoom(room)}`;
+    }
+
+    function fmtTime(iso) {
+      try { return new Date(iso).toLocaleTimeString(); } catch (_) { return ''; }
+    }
+
+    function appendMessage({type, sender, content, timestamp, room}) {
+      const div = document.createElement('div');
+      div.className = 'msg';
+
+      if (type === 'JOIN' || type === 'LEAVE') div.classList.add('sys');
+      if (sender && currentUser && sender === currentUser && type === 'CHAT') div.classList.add('me');
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+
+      const roomText = room ? `#${room}` : '';
+      if (type === 'CHAT') meta.textContent = `${sender} ${roomText} • ${fmtTime(timestamp)}`;
+      else meta.textContent = `System ${roomText} • ${fmtTime(timestamp)}`;
+
+      const body = document.createElement('div');
+      if (type === 'CHAT') body.textContent = content || '';
+      else body.textContent = `${sender} ${content || ''}`;
+
+      div.appendChild(meta);
+      div.appendChild(body);
+
+      const chat = $('chat');
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    function pickRoom(selectId, customId) {
+      const custom = $(customId).value.trim();
+      const chosen = custom ? custom : $(selectId).value;
+      return normalizeRoom(chosen);
+    }
+
+    function subscribeToRoom(room) {
+      if (!stompClient) return;
+
+      if (roomSubscription) {
+        roomSubscription.unsubscribe();
+        roomSubscription = null;
+      }
+
+      roomSubscription = stompClient.subscribe(roomTopic(room), (frame) => {
+        const msg = JSON.parse(frame.body);
+        appendMessage(msg);
+      });
+    }
+
+    function sendJoin(room) {
+      stompClient.send('/app/chat.join', {}, JSON.stringify({
+        sender: currentUser,
+        room: room,
+        content: '',
+        type: 'JOIN'
+      }));
+    }
+
+    function sendLeave(room) {
+      if (!stompClient || !currentUser) return;
+      stompClient.send('/app/chat.leave', {}, JSON.stringify({
+        sender: currentUser,
+        room: room,
+        content: '',
+        type: 'LEAVE'
+      }));
+    }
+
+    function connect(username, room) {
+      const socket = new SockJS('/ws');
+      stompClient = Stomp.over(socket);
+      stompClient.debug = null;
+
+      stompClient.connect({}, () => {
+        currentRoom = normalizeRoom(room);
+
+        $('who').textContent = currentUser;
+        $('roomLabel').textContent = currentRoom;
+
+        subscribeToRoom(currentRoom);
+        sendJoin(currentRoom);
+
+        show($('loginCard'), false);
+        show($('chatCard'), true);
+        $('message').focus();
+      }, (err) => {
+        console.error('STOMP error', err);
+        alert('Failed to connect. Check server logs.');
+      });
+    }
+
+    function sendMessage() {
+      const text = $('message').value.trim();
+      if (!text || !stompClient) return;
+
+      stompClient.send('/app/chat.send', {}, JSON.stringify({
+        sender: currentUser,
+        room: currentRoom,
+        content: text,
+        type: 'CHAT'
+      }));
+
+      $('message').value = '';
+      $('message').focus();
+    }
+
+    function switchRoom(nextRoom) {
+      const normalized = normalizeRoom(nextRoom);
+      if (!stompClient || !normalized || normalized === currentRoom) return;
+
+      // Best-effort: tell old room you left, then move.
+      sendLeave(currentRoom);
+
+      currentRoom = normalized;
+      $('roomLabel').textContent = currentRoom;
+
+      subscribeToRoom(currentRoom);
+      sendJoin(currentRoom);
+
+      appendMessage({
+        type: 'JOIN',
+        sender: currentUser,
+        room: currentRoom,
+        content: 'switched rooms',
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    function disconnect() {
+      if (stompClient && currentUser && currentRoom) {
+        sendLeave(currentRoom);
+      }
+
+      setTimeout(() => {
+        if (roomSubscription) {
+          roomSubscription.unsubscribe();
+          roomSubscription = null;
+        }
+
+        if (stompClient) stompClient.disconnect(() => {});
+        stompClient = null;
+        currentUser = null;
+        currentRoom = null;
+        $('chat').innerHTML = '';
+
+        show($('chatCard'), false);
+        show($('loginCard'), true);
+        $('username').focus();
+      }, 150);
+    }
+
+    $('btnJoin').addEventListener('click', () => {
+      const username = $('username').value.trim();
+      if (!username) return alert('Enter a username');
+
+      const room = pickRoom('roomSelect', 'customRoom');
+
+      currentUser = username;
+      connect(username, room);
+    });
+
+    $('btnSend').addEventListener('click', sendMessage);
+    $('btnDisconnect').addEventListener('click', disconnect);
+
+    $('btnSwitchRoom').addEventListener('click', () => {
+      const nextRoom = pickRoom('switchRoomSelect', 'switchCustomRoom');
+      switchRoom(nextRoom);
+    });
+
+    $('message').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') sendMessage();
+    });
+
+    $('username').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') $('btnJoin').click();
+    });
+
+    window.addEventListener('beforeunload', () => {
+      try { if (stompClient && currentUser && currentRoom) sendLeave(currentRoom); } catch (_) {}
+    });
+</script>
+</body>
+</html>
